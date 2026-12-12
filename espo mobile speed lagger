@@ -1,0 +1,635 @@
+local Players = game:GetService("Players")
+local UIS = game:GetService("UserInputService")
+local RS = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+
+local LP = Players.LocalPlayer
+local playerGui = LP:WaitForChild("PlayerGui")
+local isMobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
+
+local CONFIG_FILE = "espo_config.json"
+local config = {
+	isActive = false,
+	power = 1000,
+	burst = 6,
+	burstMobile = 4,
+	delay = 0.005,
+	delayMobile = 0.01,
+	bind = "V"
+}
+
+local isBinding = false
+local activeBind = Enum.KeyCode.V
+local EventA = nil
+local EventB = nil
+local fallbackEvents = {}
+local lagging = false
+local lagThread = nil
+local packetCount = 0
+
+local MAX_PACKETS_DESKTOP = 450
+local MAX_PACKETS_MOBILE  = 220
+local RATE_WINDOW = 1
+
+local MIN_V, MAX_V = 1000, 2000000
+local DEFAULT_VALUE = 1000
+local packetValue = DEFAULT_VALUE
+local packetRemote = nil
+local packetPayload = table.create(packetValue, function() end)
+local fireserving = false
+local fireThread = nil
+
+local ACCENT = Color3.fromRGB(255, 255, 255)
+local BG_PANEL = Color3.fromRGB(0, 0, 0)
+local TEXT_MUTED = Color3.fromRGB(255, 255, 255)
+local TEXT_WHITE = Color3.fromRGB(255, 255, 255)
+local CARD_BG = Color3.fromRGB(0, 0, 0)
+
+local function getBurst()
+	return isMobile and config.burstMobile or config.burst
+end
+local function getDelay()
+	return isMobile and config.delayMobile or config.delay
+end
+local function getMaxPPS()
+	return isMobile and MAX_PACKETS_MOBILE or MAX_PACKETS_DESKTOP
+end
+
+local function saveConfig()
+	if writefile then
+		pcall(function()
+			writefile(CONFIG_FILE, HttpService:JSONEncode(config))
+		end)
+	end
+end
+local function saveCfg(key, value)
+	config[key] = value
+	saveConfig()
+end
+
+local function loadConfig()
+	if isfile and isfile(CONFIG_FILE) then
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(readfile(CONFIG_FILE))
+		end)
+		if ok and type(data) == "table" then
+			for k, v in pairs(data) do
+				if config[k] ~= nil and type(v) == type(config[k]) then
+					config[k] = v
+				end
+			end
+		end
+	end
+end
+loadConfig()
+
+local function formatNum(n)
+	n = math.floor(tonumber(n) or 0)
+	return tostring(n)
+end
+
+local function isRemote(inst)
+	return inst and (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") or inst:IsA("RemoteFunction"))
+end
+
+local function scanForRemotes()
+	fallbackEvents = {}
+	EventA, EventB = nil, nil
+	local ok, net = pcall(function()
+		local pkgs = RS:WaitForChild("Packages", 5)
+		return pkgs and pkgs:WaitForChild("Net", 5)
+	end)
+	if ok and net then
+		local kids = net:GetChildren()
+		if kids[6] then EventA = kids[6] end
+		if kids[7] then EventB = kids[7] end
+		for _, kid in ipairs(kids) do
+			if isRemote(kid) and kid ~= EventA and kid ~= EventB then
+				table.insert(fallbackEvents, kid)
+			end
+		end
+	end
+	if not EventA then
+		for _, inst in ipairs(RS:GetDescendants()) do
+			if isRemote(inst) then
+				table.insert(fallbackEvents, inst)
+				if not EventA then EventA = inst
+				elseif not EventB then EventB = inst end
+			end
+		end
+	end
+	packetRemote = EventA or EventB or fallbackEvents[1]
+	return packetRemote
+end
+
+scanForRemotes()
+
+local function fireRemote(remote, payload)
+	if not remote then return end
+	pcall(function()
+		if remote:IsA("RemoteFunction") then
+			remote:InvokeServer(payload)
+		else
+			remote:FireServer(payload)
+		end
+	end)
+end
+
+if playerGui:FindFirstChild("EspoUI") then
+	playerGui.EspoUI:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "EspoUI"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.IgnoreGuiInset = true
+screenGui.Parent = playerGui
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.new(0, 220, 0, 232)
+main.Position = UDim2.new(0.5, -110, 0.5, -116)
+main.BackgroundColor3 = BG_PANEL
+main.BackgroundTransparency = 0.5
+main.BorderSizePixel = 0
+main.Parent = screenGui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 16)
+corner.Parent = main
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(255, 255, 255)
+stroke.Thickness = 1
+stroke.Transparency = 0
+stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+stroke.Parent = main
+
+local padding = Instance.new("UIPadding")
+padding.PaddingTop = UDim.new(0, 12)
+padding.PaddingBottom = UDim.new(0, 12)
+padding.PaddingLeft = UDim.new(0, 12)
+padding.PaddingRight = UDim.new(0, 12)
+padding.Parent = main
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 36)
+topBar.BackgroundTransparency = 1
+topBar.Parent = main
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -60, 0, 22)
+title.BackgroundTransparency = 1
+title.Text = "ESPO"
+title.Font = Enum.Font.GothamBlack
+title.TextSize = 20
+title.TextColor3 = ACCENT
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = topBar
+
+local subTitle = Instance.new("TextLabel")
+subTitle.Size = UDim2.new(1, 0, 0, 12)
+subTitle.Position = UDim2.new(0, 0, 0, 22)
+subTitle.BackgroundTransparency = 1
+subTitle.Text = isMobile and "SPEED LAGGER (MOBILE)" or "SPEED LAGGER"
+subTitle.Font = Enum.Font.GothamBold
+subTitle.TextSize = 9
+subTitle.TextColor3 = TEXT_MUTED
+subTitle.TextXAlignment = Enum.TextXAlignment.Left
+subTitle.Parent = topBar
+
+local statusBtn = Instance.new("TextButton")
+statusBtn.Size = UDim2.new(0, 60, 0, 20)
+statusBtn.Position = UDim2.new(1, -60, 0, 4)
+statusBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+statusBtn.BackgroundTransparency = 0.5
+statusBtn.Text = "● RUNNING"
+statusBtn.Font = Enum.Font.GothamBold
+statusBtn.TextSize = 9
+statusBtn.TextColor3 = TEXT_WHITE
+statusBtn.AutoButtonColor = false
+statusBtn.Parent = topBar
+
+local statusCorner = Instance.new("UICorner")
+statusCorner.CornerRadius = UDim.new(0, 6)
+statusCorner.Parent = statusBtn
+
+local statusStroke = Instance.new("UIStroke")
+statusStroke.Color = Color3.fromRGB(255, 255, 255)
+statusStroke.Thickness = 1
+statusStroke.Transparency = 0
+statusStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+statusStroke.Parent = statusBtn
+
+local grid = Instance.new("Frame")
+grid.Size = UDim2.new(1, 0, 0, 100)
+grid.Position = UDim2.new(0, 0, 0, 42)
+grid.BackgroundTransparency = 1
+grid.Parent = main
+
+local gLayout = Instance.new("UIGridLayout")
+gLayout.CellSize = UDim2.new(0.5, -4, 0.5, -4)
+gLayout.CellPadding = UDim2.new(0, 8, 0, 8)
+gLayout.SortOrder = Enum.SortOrder.LayoutOrder
+gLayout.Parent = grid
+
+local function createCard(textLabel, defaultValue, layoutOrder)
+	local card = Instance.new("Frame")
+	card.BackgroundColor3 = CARD_BG
+	card.BackgroundTransparency = 0.5
+	card.LayoutOrder = layoutOrder
+	card.Parent = grid
+
+	local cCorner = Instance.new("UICorner")
+	cCorner.CornerRadius = UDim.new(0, 10)
+	cCorner.Parent = card
+
+	local cStroke = Instance.new("UIStroke")
+	cStroke.Color = Color3.fromRGB(255, 255, 255)
+	cStroke.Thickness = 1
+	cStroke.Transparency = 0
+	cStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	cStroke.Parent = card
+
+	local cLabel = Instance.new("TextLabel")
+	cLabel.Size = UDim2.new(1, -16, 0, 12)
+	cLabel.Position = UDim2.new(0, 8, 0, 6)
+	cLabel.BackgroundTransparency = 1
+	cLabel.Text = textLabel
+	cLabel.Font = Enum.Font.GothamBold
+	cLabel.TextSize = 8
+	cLabel.TextColor3 = TEXT_MUTED
+	cLabel.TextXAlignment = Enum.TextXAlignment.Left
+	cLabel.Parent = card
+
+	local cValue = Instance.new("TextButton")
+	cValue.Size = UDim2.new(1, -16, 0, 20)
+	cValue.Position = UDim2.new(0, 8, 0, 20)
+	cValue.BackgroundTransparency = 1
+	cValue.Text = defaultValue
+	cValue.Font = Enum.Font.GothamBlack
+	cValue.TextSize = 16
+	cValue.TextColor3 = ACCENT
+	cValue.TextXAlignment = Enum.TextXAlignment.Left
+	cValue.AutoButtonColor = false
+	cValue.Parent = card
+
+	local cInput = Instance.new("TextBox")
+	cInput.Size = UDim2.new(1, 0, 1, 0)
+	cInput.BackgroundTransparency = 1
+	cInput.Text = ""
+	cInput.Font = Enum.Font.GothamBlack
+	cInput.TextSize = 16
+	cInput.TextColor3 = ACCENT
+	cInput.TextXAlignment = Enum.TextXAlignment.Left
+	cInput.PlaceholderText = ""
+	cInput.Visible = false
+	cInput.ClearTextOnFocus = false
+	cInput.Parent = cValue
+
+	return cValue, cInput
+end
+
+local pwrDisplay, pwrInput = createCard("INTENSITY", tostring(config.power), 1)
+local burstDisplay, burstInput = createCard("BURST", tostring(getBurst()), 2)
+local delayDisplay, delayInput = createCard("DELAY", tostring(getDelay()), 3)
+
+local keybindCard = Instance.new("Frame")
+keybindCard.BackgroundColor3 = CARD_BG
+keybindCard.BackgroundTransparency = 0.5
+keybindCard.LayoutOrder = 4
+keybindCard.Parent = grid
+
+local kCorner = Instance.new("UICorner")
+kCorner.CornerRadius = UDim.new(0, 10)
+kCorner.Parent = keybindCard
+
+local kStroke = Instance.new("UIStroke")
+kStroke.Color = Color3.fromRGB(255, 255, 255)
+kStroke.Thickness = 1
+kStroke.Transparency = 0
+kStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+kStroke.Parent = keybindCard
+
+local kLabel = Instance.new("TextLabel")
+kLabel.Size = UDim2.new(1, -16, 0, 12)
+kLabel.Position = UDim2.new(0, 8, 0, 6)
+kLabel.BackgroundTransparency = 1
+kLabel.Text = "KEYBIND"
+kLabel.Font = Enum.Font.GothamBold
+kLabel.TextSize = 8
+kLabel.TextColor3 = TEXT_MUTED
+kLabel.TextXAlignment = Enum.TextXAlignment.Left
+kLabel.Parent = keybindCard
+
+local keybindBtn = Instance.new("TextButton")
+keybindBtn.Size = UDim2.new(1, -16, 0, 20)
+keybindBtn.Position = UDim2.new(0, 8, 0, 20)
+keybindBtn.BackgroundTransparency = 1
+keybindBtn.Text = config.bind
+keybindBtn.Font = Enum.Font.GothamBlack
+keybindBtn.TextSize = 16
+keybindBtn.TextColor3 = ACCENT
+keybindBtn.TextXAlignment = Enum.TextXAlignment.Left
+keybindBtn.AutoButtonColor = false
+keybindBtn.Parent = keybindCard
+
+local mainBtn = Instance.new("TextButton")
+mainBtn.Size = UDim2.new(1, 0, 0, 36)
+mainBtn.Position = UDim2.new(0, 0, 0, 150)
+mainBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+mainBtn.BackgroundTransparency = 0.5
+mainBtn.Text = "STOP"
+mainBtn.Font = Enum.Font.GothamBlack
+mainBtn.TextSize = 18
+mainBtn.TextColor3 = TEXT_WHITE
+mainBtn.AutoButtonColor = false
+mainBtn.Parent = main
+
+local mainBtnCorner = Instance.new("UICorner")
+mainBtnCorner.CornerRadius = UDim.new(0, 10)
+mainBtnCorner.Parent = mainBtn
+
+local mainBtnStroke = Instance.new("UIStroke")
+mainBtnStroke.Color = Color3.fromRGB(255, 255, 255)
+mainBtnStroke.Thickness = 1
+mainBtnStroke.Transparency = 0
+mainBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+mainBtnStroke.Parent = mainBtn
+
+local footer = Instance.new("Frame")
+footer.Size = UDim2.new(1, 0, 0, 16)
+footer.Position = UDim2.new(0, 0, 0, 194)
+footer.BackgroundTransparency = 1
+footer.Parent = main
+
+local fLabel = Instance.new("TextLabel")
+fLabel.Size = UDim2.new(1, -60, 1, 0)
+fLabel.BackgroundTransparency = 1
+fLabel.Text = "TOTAL PACKET"
+fLabel.Font = Enum.Font.GothamBold
+fLabel.TextSize = 8
+fLabel.TextColor3 = TEXT_MUTED
+fLabel.TextXAlignment = Enum.TextXAlignment.Right
+fLabel.Parent = footer
+
+local fValue = Instance.new("TextLabel")
+fValue.Size = UDim2.new(0, 60, 1, 0)
+fValue.Position = UDim2.new(1, -60, 0, 0)
+fValue.BackgroundTransparency = 1
+fValue.Text = "0"
+fValue.Font = Enum.Font.GothamBlack
+fValue.TextSize = 12
+fValue.TextColor3 = TEXT_WHITE
+fValue.TextXAlignment = Enum.TextXAlignment.Right
+fValue.Parent = footer
+
+local function setPower(v)
+	local num = tonumber(v) or config.power
+	config.power = math.clamp(math.floor(num), MIN_V, MAX_V)
+	packetValue = config.power
+	packetPayload = table.create(packetValue, function() end)
+	pwrDisplay.Text = tostring(config.power)
+end
+
+local function setBurst(v)
+	local num = tonumber(v) or getBurst()
+	local clamped = math.clamp(math.floor(num), 1, 25)
+	if isMobile then
+		config.burstMobile = clamped
+		burstDisplay.Text = tostring(config.burstMobile)
+	else
+		config.burst = clamped
+		burstDisplay.Text = tostring(config.burst)
+	end
+end
+
+local function setDelay(v)
+	local num = tonumber(v) or getDelay()
+	local clamped = math.clamp(num, 0, 100)
+	clamped = math.floor(clamped * 10000 + 0.5) / 10000
+	if isMobile then
+		config.delayMobile = clamped
+		delayDisplay.Text = tostring(config.delayMobile)
+	else
+		config.delay = clamped
+		delayDisplay.Text = tostring(config.delay)
+	end
+end
+
+local function updateTotal()
+	fValue.Text = formatNum(packetCount)
+end
+
+-- ============================================================
+-- RATE LIMIT NON BLOCCANTE
+-- Non aspetta MAI. Se il tetto PPS è raggiunto ritorna false
+-- e il loop salta semplicemente il burst, senza sincronizzarsi
+-- con nulla di esterno.
+-- ============================================================
+local rateWindowStart = tick()
+local rateCount = 0
+
+local function rateAllow()
+	local now = tick()
+	if now - rateWindowStart >= RATE_WINDOW then
+		rateWindowStart = now
+		rateCount = 0
+	end
+	if rateCount >= getMaxPPS() then
+		return false -- salta il burst, ZERO attese
+	end
+	rateCount = rateCount + 1
+	return true
+end
+
+local function stopFireServer()
+	fireserving = false
+	if fireThread then
+		pcall(task.cancel, fireThread)
+		fireThread = nil
+	end
+end
+
+-- ============================================================
+-- LOOP DI INVIO INDIPENDENTE
+-- Aspetta SOLO il proprio delay (scelta tua), mai gli altri.
+-- ============================================================
+local function startFireServer()
+	if fireserving then return end
+	if not packetRemote then scanForRemotes() end
+	if not packetRemote then
+		warn("[Espo] Nessun remote CA/Biz trovato.")
+		return
+	end
+	fireserving = true
+	packetPayload = table.create(packetValue, function() end)
+
+	fireThread = task.spawn(function()
+		while fireserving do
+			-- Inviamo solo se siamo sotto il nostro tetto PPS.
+			-- Se siamo sopra, saltiamo: nessuna attesa, nessuna
+			-- sincronizzazione con script esterni.
+			if rateAllow() then
+				local payload = packetPayload
+				local burst = getBurst()
+				for _ = 1, burst do
+					if not fireserving then break end
+					fireRemote(packetRemote, payload)
+					packetCount = packetCount + 1
+				end
+			end
+			-- Unica attesa: il TUO delay configurato.
+			local waitTime = getDelay()
+			if waitTime <= 0 then
+				task.wait()
+			else
+				task.wait(waitTime)
+			end
+			updateTotal()
+		end
+	end)
+end
+
+local function startLagging()
+	if lagging then return end
+	lagging = true
+	mainBtn.Text = "STOP"
+	statusBtn.Text = "● RUNNING"
+	statusBtn.TextColor3 = Color3.fromRGB(100, 255, 100)
+	updateTotal()
+	rateWindowStart = tick()
+	rateCount = 0
+	startFireServer()
+end
+
+local function stopLagging()
+	if not lagging then return end
+	lagging = false
+	stopFireServer()
+	mainBtn.Text = "START"
+	statusBtn.Text = "○ STOPPED"
+	statusBtn.TextColor3 = TEXT_MUTED
+end
+
+local function togglePacket()
+	if lagging then
+		config.isActive = false
+		stopLagging()
+	else
+		config.isActive = true
+		startLagging()
+	end
+	saveConfig()
+end
+
+mainBtn.MouseButton1Click:Connect(togglePacket)
+
+pwrDisplay.MouseButton1Click:Connect(function()
+	if not pwrInput.Visible then
+		pwrInput.Text = tostring(config.power)
+		pwrDisplay.Text = ""
+		pwrInput.Visible = true
+		pwrInput:CaptureFocus()
+	end
+end)
+pwrInput.FocusLost:Connect(function()
+	setPower(pwrInput.Text)
+	pwrInput.Text = ""
+	pwrInput.Visible = false
+	saveConfig()
+end)
+
+burstDisplay.MouseButton1Click:Connect(function()
+	if not burstInput.Visible then
+		burstInput.Text = tostring(getBurst())
+		burstDisplay.Text = ""
+		burstInput.Visible = true
+		burstInput:CaptureFocus()
+	end
+end)
+burstInput.FocusLost:Connect(function()
+	setBurst(burstInput.Text)
+	burstInput.Text = ""
+	burstInput.Visible = false
+	saveConfig()
+end)
+
+delayDisplay.MouseButton1Click:Connect(function()
+	if not delayInput.Visible then
+		delayInput.Text = tostring(getDelay())
+		delayDisplay.Text = ""
+		delayInput.Visible = true
+		delayInput:CaptureFocus()
+	end
+end)
+delayInput.FocusLost:Connect(function()
+	setDelay(delayInput.Text)
+	delayInput.Text = ""
+	delayInput.Visible = false
+	saveConfig()
+end)
+
+keybindBtn.MouseButton1Click:Connect(function()
+	if not isBinding then
+		isBinding = true
+		keybindBtn.Text = "..."
+	end
+end)
+
+UIS.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if isBinding then
+		local keyCode = input.KeyCode
+		if keyCode ~= Enum.KeyCode.Unknown then
+			activeBind = keyCode
+			config.bind = keyCode.Name
+			keybindBtn.Text = keyCode.Name
+			isBinding = false
+			saveConfig()
+		end
+		return
+	end
+	if input.KeyCode == activeBind then
+		togglePacket()
+	end
+end)
+
+local dragging, dragStart, startPos
+main.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = main.Position
+	end
+end)
+main.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end)
+UIS.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end)
+
+if config.bind then activeBind = Enum.KeyCode[config.bind] or Enum.KeyCode.V end
+keybindBtn.Text = config.bind or "V"
+setPower(config.power)
+setBurst(isMobile and config.burstMobile or config.burst)
+setDelay(isMobile and config.delayMobile or config.delay)
+updateTotal()
+statusBtn.Text = "○ STOPPED"
+statusBtn.TextColor3 = TEXT_MUTED
+mainBtn.Text = "START"
+
+LP.AncestryChanged:Connect(function()
+	if not LP.Parent then
+		stopLagging()
+		stopFireServer()
+	end
+end)
